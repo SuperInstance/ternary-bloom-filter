@@ -1,94 +1,121 @@
 //! # ternary-bloom-filter
 //!
-//! Ternary Bloom filter: {-1,0,+1} weighted bits for GPU membership testing.
-//! Positive bits boost membership, negative bits block it.
+//! An allow filter and a block filter over the same 1024 slots. Each slot
+//! reads as a trit: +1 allowed, -1 blocked, 0 neither or both. A block wins.
+//! Like any Bloom filter it can report an item that was never inserted.
 
 const DEFAULT_SIZE: usize = 1024;
 
-fn hash(data: &[u8], seed: u64) -> usize {
-    let mut h: u64 = seed;
-    for &b in data {
-        h = h.wrapping_mul(31).wrapping_add(b as u64);
-    }
-    (h % DEFAULT_SIZE as u64) as usize
+const POSITIVE: u8 = 0b01;
+const NEGATIVE: u8 = 0b10;
+
+/// Finalizer of SplitMix64.
+fn mix(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
 }
 
 #[derive(Debug, Clone)]
 pub struct TernaryBloom {
-    bits: Vec<i8>, // {-1, 0, +1}
+    slots: Vec<u8>, // POSITIVE | NEGATIVE flags
     hash_count: usize,
     positive_count: u64,
     negative_count: u64,
 }
 
 impl TernaryBloom {
+    /// `hash_count` of 0 is treated as 1.
     pub fn new(hash_count: usize) -> Self {
         Self {
-            bits: vec![0; DEFAULT_SIZE],
-            hash_count,
+            slots: vec![0; DEFAULT_SIZE],
+            hash_count: hash_count.max(1),
             positive_count: 0,
             negative_count: 0,
         }
     }
 
+    /// The item's slots, by double hashing over FNV-1a.
+    fn positions(&self, item: &[u8]) -> impl Iterator<Item = usize> {
+        let h = item.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        let start = mix(h);
+        let step = mix(h ^ 0x9e3779b97f4a7c15) | 1;
+        (0..self.hash_count as u64)
+            .map(move |i| (start.wrapping_add(i.wrapping_mul(step)) % DEFAULT_SIZE as u64) as usize)
+    }
+
+    fn mark(&mut self, item: &[u8], flag: u8) {
+        for i in self.positions(item) {
+            self.slots[i] |= flag;
+        }
+    }
+
+    fn all_marked(&self, item: &[u8], flag: u8) -> bool {
+        self.positions(item).all(|i| self.slots[i] & flag != 0)
+    }
+
+    fn trit(slot: u8) -> i32 {
+        i32::from(slot & POSITIVE != 0) - i32::from(slot & NEGATIVE != 0)
+    }
+
     /// Insert with positive weight (boost membership).
     pub fn insert_positive(&mut self, item: &[u8]) {
-        for i in 0..self.hash_count {
-            let idx = hash(item, i as u64);
-            self.bits[idx] = 1;
-        }
+        self.mark(item, POSITIVE);
         self.positive_count += 1;
     }
 
-    /// Insert with negative weight (block membership).
+    /// Insert with negative weight (block membership). This cannot be undone.
     pub fn insert_negative(&mut self, item: &[u8]) {
-        for i in 0..self.hash_count {
-            let idx = hash(item, i as u64);
-            self.bits[idx] = -1;
-        }
+        self.mark(item, NEGATIVE);
         self.negative_count += 1;
     }
 
-    /// Check membership: returns sum of weights at hash positions.
+    /// Signed score: the sum of the trits at the item's slots. A hint only; use
+    /// [`contains`](Self::contains) and [`blocked`](Self::blocked) to decide.
     pub fn check(&self, item: &[u8]) -> i32 {
-        (0..self.hash_count)
-            .map(|i| self.bits[hash(item, i as u64)] as i32)
+        self.positions(item)
+            .map(|i| Self::trit(self.slots[i]))
             .sum()
     }
 
-    /// Check if positively present.
+    /// Probably inserted as positive, and not blocked. An allowed item is only
+    /// reported absent if the block side claims it.
     pub fn contains(&self, item: &[u8]) -> bool {
-        self.check(item) > 0
+        self.all_marked(item, POSITIVE) && !self.blocked(item)
     }
 
-    /// Check if negatively blocked.
+    /// Probably inserted as negative. Never false for a blocked item.
     pub fn blocked(&self, item: &[u8]) -> bool {
-        self.check(item) < 0
+        self.all_marked(item, NEGATIVE)
     }
 
-    /// Merge two filters: positive wins ties (conservative).
+    /// Union of two filters; the order does not matter. Both must use the same
+    /// `hash_count`, or lookups for the other side's items can fail.
     pub fn merge(&mut self, other: &TernaryBloom) {
-        for (a, b) in self.bits.iter_mut().zip(&other.bits) {
-            if *b != 0 && *a == 0 {
-                *a = *b;
-            } else if *a == *b { /* already same */
-            } else if *a == 1 && *b == -1 {
-                *a = 0;
-            } // conflict → neutral
+        for (a, b) in self.slots.iter_mut().zip(&other.slots) {
+            *a |= b;
         }
+        self.positive_count += other.positive_count;
+        self.negative_count += other.negative_count;
     }
 
-    /// Pack to u32 for GPU transfer (16 bits per u32, 2 bits each).
+    /// Pack to u32 for GPU transfer (16 slots per u32, 2 bits each):
+    /// `00` empty, `01` positive, `11` negative, `10` both.
     pub fn pack_for_gpu(&self) -> Vec<u32> {
-        self.bits
+        self.slots
             .chunks(16)
             .map(|chunk| {
                 let mut packed = 0u32;
                 for (i, &v) in chunk.iter().enumerate() {
                     let bits = match v {
-                        -1 => 0b11u32,
-                        1 => 0b01,
-                        _ => 0b00,
+                        NEGATIVE => 0b11u32,
+                        POSITIVE => 0b01,
+                        0 => 0b00,
+                        _ => 0b10,
                     };
                     packed |= bits << (i * 2);
                 }
@@ -104,7 +131,7 @@ impl TernaryBloom {
         self.negative_count
     }
     pub fn fill_rate(&self) -> f64 {
-        self.bits.iter().filter(|&&b| b != 0).count() as f64 / self.bits.len() as f64
+        self.slots.iter().filter(|&&b| b != 0).count() as f64 / self.slots.len() as f64
     }
 }
 
