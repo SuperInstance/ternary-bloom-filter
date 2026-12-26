@@ -1,6 +1,6 @@
 [package]
 name = "ternary-bloom-filter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Bloom filter with an allow side and a block side over the same 1024 slots, each reading as -1, 0 or +1."
 exclude = [".github/"]

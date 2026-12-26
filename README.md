@@ -113,3 +113,18 @@ See [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/A
 ## License
 
 Apache-2.0
+
+## Install
+
+```bash
+cargo add ternary-bloom-filter@0.2.1
+```
+
+**Latest release:** [0.2.1](https://docs.rs/ternary-bloom-filter/0.2.1) · [source](https://github.com/SuperInstance/ternary-bloom-filter) · [changelog](https://github.com/SuperInstance/ternary-bloom-filter/blob/main/CHANGELOG.md)
+
+## Version history
+
+| Version | Released | What changed |
+|---|---|---|
+| 0.2.1 | 2026-12-25 | Licence: MIT, everywhere and only MIT. Visitor-facing README. |
+| 0.1.0 | 2026-06-11 | See the changelog. |
