@@ -1,6 +1,6 @@
 # Ternary Bloom Filter
 
-**Ternary Bloom Filter** is a GPU-accelerable membership testing data structure using {-1, 0, +1} weighted bits — positive bits boost membership confidence, negative bits block it, and zero bits are neutral. This provides 16× memory density over FP32 Bloom filters.
+**Ternary Bloom Filter** is a membership test with an allow side and a block side. Each of its 1024 slots reads as a trit: +1 allowed, -1 blocked, 0 neither or both. It can pack itself into 64 `u32` words for upload to a GPU; there is no GPU code here.
 
 ## Why It Matters
 
@@ -25,55 +25,50 @@ False positive rate: (1 - e^(-kn/m))^k for n items, m bits, k hashes.
 
 ### Ternary Extension
 
-Instead of bits {0, 1}, the array uses trits {-1, 0, +1}:
+Each slot keeps two flags, one per side:
 
 ```
 insert_positive(item):
-    for i in 0..k: bits[hash_i(item)] = +1
+    for i in 0..k: slot[hash_i(item)].positive = true
 
 insert_negative(item):
-    for i in 0..k: bits[hash_i(item)] = -1
+    for i in 0..k: slot[hash_i(item)].negative = true
 
-check(item) → Σ bits[hash_i(item)] for i in 0..k
-    score > 0: probably in positive set
-    score < 0: probably in negative set
-    score = 0: not in either set (or conflicting)
+blocked(item)  = all k slots have negative
+contains(item) = all k slots have positive, and not blocked(item)
+check(item)    = Σ (positive - negative) over the k slots
 ```
 
-Hash function: `h(data, seed) = (seed · 31 + Σ byte) mod m`. Cost: **O(L + k)** where L = data length.
+A block wins over an allow and cannot be taken back. `check` is a signed hint between -k and k, not a decision.
+
+The k positions come from double hashing over FNV-1a with a SplitMix64 finish: `(h1 + i·h2) mod 1024`. Cost: **O(L + k)** where L = data length. It is not a keyed hash, so someone who picks the items can make collisions.
 
 ### False Positive Rate
 
-With n+ items in the positive set and n- in the negative set:
+With n+ allowed and n- blocked items, each side is an ordinary Bloom filter:
 
 ```
-P(false positive) ≈ (1 - e^(-k·n+/m))^k
+P(false allow) ≈ (1 - e^(-k·n+/1024))^k
+P(false block) ≈ (1 - e^(-k·n-/1024))^k
 ```
 
-The negative set doesn't increase false positives (it adds true negatives). But conflicts (same hash position for + and - items) increase uncertainty — the check returns 0 instead of ±k.
+A false block also hides a real member. Measured false allows, k = 3, nothing blocked, 200,000 lookups per row:
 
-### Memory Density
+| n+  | measured | formula |
+|-----|----------|---------|
+| 50  | 0.26%    | 0.25%   |
+| 100 | 1.63%    | 1.64%   |
+| 200 | 8.78%    | 8.72%   |
 
-```
-FP32 Bloom:  32 bits per slot
-Binary Bloom: 1 bit per slot
-Ternary Bloom: 2 bits per slot (encodes -1, 0, +1)
+The size is fixed, so the filter fills up: at n = 200 about one lookup in eleven is wrong.
 
-Density vs FP32: 32/2 = 16×
-Density vs binary: 1/2 = 0.5× (half as dense, but signed!)
-```
+### Memory
+
+In memory each slot is one byte. Packed, it is 2 bits: 16× smaller than a 32-bit float per slot, and twice the size of a plain bit.
 
 ### Merge Operation
 
-```rust
-merge(other):
-    for (a, b) in bits.iter_mut().zip(other.bits):
-        if b != 0 && a == 0: a = b   // adopt non-zero
-        if a == b: continue           // agree
-        // Conflicting: keep existing (conservative)
-```
-
-Merge: **O(m)** where m = filter size.
+`merge` is the union of the flags, so the order does not matter. Both filters must use the same k. **O(m)** where m = 1024.
 
 ## Quick Start
 
@@ -85,26 +80,27 @@ let mut filter = TernaryBloom::new(3); // 3 hash functions
 filter.insert_positive(b"trusted_agent");
 filter.insert_negative(b"banned_agent");
 
-assert!(filter.contains(b"trusted_agent"));   // true (score > 0)
-assert!(filter.blocked(b"banned_agent"));     // true (score < 0)
-assert!(!filter.contains(b"unknown"));        // false (score = 0)
+assert!(filter.contains(b"trusted_agent"));
+assert!(filter.blocked(b"banned_agent"));
+assert!(!filter.contains(b"unknown"));
 ```
 
 ## API
 
 | Type | Description |
 |------|-------------|
-| `TernaryBloom` | Vec<i8> of {-1, 0, +1} with k hash functions |
-| `insert_positive(item)` | Boost membership for item |
-| `insert_negative(item)` | Block membership for item |
-| `check(item) → i32` | Signed confidence score |
-| `contains(item) → bool` | True if check > 0 |
-| `blocked(item) → bool` | True if check < 0 |
-| `merge(other)` | Merge two filters (conservative) |
+| `TernaryBloom` | 1024 slots, k hash functions |
+| `insert_positive(item)` | Allow an item |
+| `insert_negative(item)` | Block an item |
+| `check(item) → i32` | Signed hint, -k to k |
+| `contains(item) → bool` | Allowed and not blocked |
+| `blocked(item) → bool` | Blocked |
+| `merge(other)` | Union of two filters |
+| `pack_for_gpu()` | 64 words, 2 bits per slot |
 
 ## Architecture Notes
 
-Ternary Bloom Filter provides GPU-accelerable membership testing for fleet access control in SuperInstance. In γ + η = C, positive insertions represent γ (growth — adding trusted agents to the allowlist) while negative insertions represent η (avoidance — blocking hostile agents via the blocklist). The signed check score naturally encodes the γ - η difference. The 2-bit encoding is compatible with GPU ternary packing from `ternary-benchmark`.
+Ternary Bloom Filter is meant for fleet access control in SuperInstance. In γ + η = C, positive insertions represent γ (growth — adding trusted agents to the allowlist) while negative insertions represent η (avoidance — blocking hostile agents via the blocklist). Because it can answer wrongly both ways, do not let it be the only guard.
 
 See [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/ARCHITECTURE.md) for fleet security architecture.
 
